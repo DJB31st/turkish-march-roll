@@ -43,9 +43,10 @@
     <label>Volume <input id="vol" type="range" min="0" max="1" step="0.01" value="0.7"></label>
     <label><input id="dyn" type="checkbox" checked> Loud and soft from the edge holes</label>
   </div>
-  <p>The piano sound is synthesised, and the basic speed is the usual figure for these rolls. <span id="drawn">The paper is redrawn from the hole positions. </span>See the <a href="https://purl.stanford.edu/zb497jz4405">original scan at Stanford Libraries</a>.</p>
+  <p>The piano sound is synthesised, and the basic speed is the usual figure for these rolls. <span id="drawn">The paper is redrawn from the hole positions. </span><span id="scan" hidden>The picture is Stanford Libraries' scan of the roll. </span><a href="https://purl.stanford.edu/zb497jz4405">See the original at Stanford Libraries</a>.</p>
 </main>
 <script src="notes.js"></script>
+<script src="scan.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 const KEY = 0, ON = 1, OFF = 2, VEL = 3, Y0 = 4, Y1 = 5, X = 6;
@@ -87,7 +88,7 @@ function string(k) {
 let ctx, master, dry, playing = false, pos = 0, anchor = 0, next = 0, timer = 0;
 const voices = new Set(), rate = () => +$('rate').value;
 const now = () => playing ? Math.min(END, pos + Math.max(0, ctx.currentTime - anchor) * rateNow) : pos;
-let rateNow = 1;
+let rateNow = 1, scanReady = false;
 
 function setup() {
   ctx = new AudioContext();
@@ -152,7 +153,7 @@ function drawPaper(y, s, W, H, bar) {
 function draw() {
   const t = now(), y = yAt(t), [W, H] = fit(glow, gc), s = W / ROLL.width, bar = H - 14;
   paper.style.transform = `translateY(${bar + y * s}px) scaleY(-1)`;
-  if (!ROLL.tiles) drawPaper(y, s, W, H, bar);
+  if (!scanReady) drawPaper(y, s, W, H, bar);
   const active = new Map();
   for (const n of notes) {
     if (n[ON] > t) break;
@@ -179,7 +180,7 @@ function draw() {
 function frame() { if (playing) { draw(); requestAnimationFrame(frame); } }
 
 $('seek').max = END;
-$('drawn').hidden = !!ROLL.tiles;
+
 $('play').onclick = () => { if (playing) { stop(); draw(); } else start(); };
 $('seek').oninput = e => moveTo(+e.target.value);
 $('rate').oninput = () => { $('rateOut').textContent = Math.round(rate() * 100) + '%'; if (playing) moveTo(now()); };
@@ -188,7 +189,10 @@ $('vol').oninput = () => { if (master) master.gain.value = +$('vol').value; };
 addEventListener('resize', draw);
 
 (async () => {
-  await Promise.all((ROLL.tiles || []).map(src => { const i = new Image(); i.alt = ''; i.src = src; paper.append(i); return i.decode().catch(() => {}); }));
+  // Show the real scan once every piece has arrived; until then, or if it fails, the paper is drawn.
+  Promise.all((ROLL.tiles || []).map(src => { const i = new Image(); i.alt = ''; i.src = src; paper.append(i); return i.decode(); }))
+    .then(t => { scanReady = t.length > 0; $('drawn').hidden = scanReady; $('scan').hidden = !scanReady; })
+    .catch(() => paper.replaceChildren()).finally(draw);
   draw();
   for (const k of new Set(notes.map(n => n[KEY]))) { string(k); await new Promise(r => setTimeout(r)); }
   $('play').disabled = false; $('play').textContent = 'Play';
