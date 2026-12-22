@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Roll player: Turkish March</title>
+<style>
+  :root { --bg:#1b1210; --ink:#f3e7d3; --dim:#b9a48c; --brass:#d9a441; --line:#46322a; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.5 Georgia, serif; }
+  main { max-width:860px; margin:0 auto; padding:18px 14px 40px; }
+  h1 { font-size:1.5rem; font-weight:400; margin:0; }
+  p { margin:0 0 12px; color:var(--dim); max-width:70ch; }
+  #stage { position:relative; overflow:hidden; height:min(62vh, 640px); background:#f3e7d3; border-radius:4px 4px 0 0; }
+  #paper { position:absolute; left:0; top:0; width:100%; transform-origin:0 0; will-change:transform; }
+  #paper img { display:block; width:100%; }
+  #glow { position:absolute; inset:0; width:100%; height:100%; }
+  #keys { display:block; width:100%; height:92px; border-radius:0 0 4px 4px; }
+  .row { display:flex; flex-wrap:wrap; gap:10px 16px; align-items:center; margin:12px 0; }
+  button { font:inherit; min-width:6em; min-height:44px; padding:8px 16px; border:0; border-radius:4px; background:var(--brass); color:#1b1210; cursor:pointer; }
+  button:disabled { opacity:.5; cursor:default; }
+  :focus-visible { outline:2px solid var(--ink); outline-offset:2px; }
+  label { display:flex; align-items:center; gap:8px; }
+  input { accent-color:var(--brass); }
+  #seek { flex:1; min-width:160px; }
+  output { font-variant-numeric:tabular-nums; }
+  a { color:var(--brass); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Mozart, Turkish March</h1>
+  <p>Played by Carl Reinecke for the Welte-Mignon in 1905. Every note is read from the holes in a scan of the paper roll.</p>
+  <div id="stage"><div id="paper"></div><canvas id="glow"></canvas></div>
+  <canvas id="keys" role="img" aria-label="Piano keyboard showing the notes being played"></canvas>
+  <div class="row">
+    <button id="play" disabled>Loading</button>
+    <input id="seek" type="range" min="0" step="0.1" value="0" aria-label="Position">
+    <output id="clock">0:00</output>
+  </div>
+  <div class="row">
+    <label>Speed <input id="rate" type="range" min="0.5" max="1.5" step="0.01" value="1"><output id="rateOut">100%</output></label>
+    <label>Volume <input id="vol" type="range" min="0" max="1" step="0.01" value="0.7"></label>
+    <label><input id="dyn" type="checkbox" checked> Loud and soft from the edge holes</label>
+  </div>
+  <p>The piano sound is synthesised, and the basic speed is the usual figure for these rolls. <span id="drawn">The paper is redrawn from the hole positions. </span>See the <a href="https://purl.stanford.edu/zb497jz4405">original scan at Stanford Libraries</a>.</p>
+</main>
+<script src="notes.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const KEY = 0, ON = 1, OFF = 2, VEL = 3, Y0 = 4, Y1 = 5, X = 6;
+const notes = ROLL.notes, END = notes.at(-1)[OFF] + 3, SR = 32000, AHEAD = 1.5;
+const lowKey = 24, highKey = 103, black = k => [1, 3, 6, 8, 10].includes(k % 12);
+
+// A note rings on after its hole ends if the sustain pedal is down.
+const ring = notes.map(n => {
+  let down = 0, up = n[OFF];
+  for (const [t, v] of ROLL.pedal) { if (t <= n[OFF]) down = v; else if (down && !v) { up = t; break; } }
+  return Math.max(n[OFF], up);
+});
+
+// --- Sound: one struck-string buffer per key ---
+const strings = {};
+function string(k) {
+  if (strings[k]) return strings[k];
+  const f = 440 * 2 ** ((k - 69) / 12), life = Math.min(5, 9 * Math.sqrt(80 / f)), n = Math.floor(life * SR);
+  const out = new Float32Array(n), stiff = 0.0002 * 2 ** ((k - 48) / 12);
+  for (let h = 1; h <= 28; h++) {
+    const fh = h * f * Math.sqrt(1 + stiff * h * h);
+    if (fh > 13000) break;
+    const amp = Math.abs(Math.sin(Math.PI * h / 7.5)) / h ** 1.05, tau = life / 3.2 / (1 + 0.22 * (h - 1));
+    for (const [cents, part, tt] of [[-0.6, .6, tau * .55], [0.7, .4, tau * 1.5]]) {   // two strings: fast then slow fade
+      const w = 2 * Math.PI * fh * 2 ** (cents / 1200) / SR, c = 2 * Math.cos(w), d = Math.exp(-1 / (tt * SR));
+      let a = 0, b = -Math.sin(w), e = amp * part;
+      for (let i = 0; i < n && e > 1e-5; i++) { out[i] += a * e; const t = c * a - b; b = a; a = t; e *= d; }
+    }
+  }
+  let peak = 0, lp = 0;
+  for (let i = 0; i < 0.03 * SR; i++) { lp += 0.12 * (Math.random() * 2 - 1 - lp); out[i] += lp * 0.5 * Math.exp(-i / (0.006 * SR)); }  // hammer
+  for (let i = 0; i < n; i++) { if (i < 40) out[i] *= i / 40; if (i > n - 2000) out[i] *= (n - i) / 2000; peak = Math.max(peak, Math.abs(out[i])); }
+  for (let i = 0; i < n; i++) out[i] /= peak;
+  const buf = new AudioBuffer({ length: n, sampleRate: SR, numberOfChannels: 1 });
+  buf.copyToChannel(out, 0);
+  return strings[k] = buf;
+}
+
+let ctx, master, dry, playing = false, pos = 0, anchor = 0, next = 0, timer = 0;
+const voices = new Set(), rate = () => +$('rate').value;
+const now = () => playing ? Math.min(END, pos + Math.max(0, ctx.currentTime - anchor) * rateNow) : pos;
+let rateNow = 1;
+
+function setup() {
+  ctx = new AudioContext();
+  master = new GainNode(ctx, { gain: +$('vol').value });
+  const comp = new DynamicsCompressorNode(ctx, { threshold: -14, ratio: 4, attack: 0.004, release: 0.2 });
+  dry = new GainNode(ctx, { gain: 0.5 });
+  const room = new AudioBuffer({ length: SR * 1.1, sampleRate: SR, numberOfChannels: 2 });
+  for (let c = 0; c < 2; c++) { const d = room.getChannelData(c); for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * Math.exp(-i / (0.25 * SR)); }
+  const verbIn = new GainNode(ctx, { gain: 0.16 }), verb = new ConvolverNode(ctx);
+  verb.buffer = ctx.sampleRate === SR ? room : (() => { const b = ctx.createBuffer(2, Math.floor(ctx.sampleRate * 1.1), ctx.sampleRate); for (let c = 0; c < 2; c++) { const d = b.getChannelData(c), s = room.getChannelData(c); for (let i = 0; i < d.length; i++) d[i] = s[Math.floor(i * SR / ctx.sampleRate)] || 0; } return b; })();
+  dry.connect(comp); dry.connect(verbIn).connect(verb).connect(comp); comp.connect(master).connect(ctx.destination);
+}
+function strike(i) {
+  const n = notes[i], at = Math.max(ctx.currentTime, anchor + (n[ON] - pos) / rateNow), end = Math.max(at + 0.05, anchor + (ring[i] - pos) / rateNow);
+  const v = ($('dyn').checked ? n[VEL] : 62) / 90, f = 440 * 2 ** ((n[KEY] - 69) / 12);
+  const src = new AudioBufferSourceNode(ctx, { buffer: string(n[KEY]) });
+  const tone = new BiquadFilterNode(ctx, { type: 'lowpass', Q: 0.3, frequency: Math.min(14000, f * 1.5 + 500 + 7000 * v * v) });
+  const g = new GainNode(ctx, { gain: 0.55 * v ** 1.7 }), pan = new StereoPannerNode(ctx, { pan: (n[KEY] - 64) / 80 });
+  g.gain.setValueAtTime(g.gain.value, end); g.gain.setTargetAtTime(0, end, 0.07);   // damper
+  src.connect(tone).connect(g).connect(pan).connect(dry);
+  src.start(at); src.stop(end + 0.6);
+  const voice = { src, g }; voices.add(voice); src.onended = () => voices.delete(voice);
+}
+function schedule() {
+  const t = now();
+  while (next < notes.length && notes[next][ON] < t + AHEAD * rateNow) strike(next++);
+  if (t >= END) { stop(); pos = 0; draw(); }
+}
+function start() {
+  if (!ctx) setup();
+  ctx.resume();
+  rateNow = rate(); anchor = ctx.currentTime + 0.08;
+  next = notes.findIndex(n => n[ON] >= pos); if (next < 0) next = notes.length;
+  playing = true; $('play').textContent = 'Pause';
+  schedule(); timer = setInterval(schedule, 200); requestAnimationFrame(frame);
+}
+function stop() {
+  pos = now(); playing = false; clearInterval(timer); $('play').textContent = 'Play';
+  for (const v of voices) { v.g.gain.cancelScheduledValues(0); v.g.gain.setTargetAtTime(0, ctx.currentTime, 0.03); v.src.stop(ctx.currentTime + 0.2); }
+}
+function moveTo(t) { const was = playing; if (was) stop(); pos = Math.min(END, Math.max(0, t)); if (was) start(); draw(); }
+
+// --- Picture ---
+const paper = $('paper'), glow = $('glow'), keys = $('keys'), gc = glow.getContext('2d'), kc = keys.getContext('2d');
+// Paper position at a time: the roll speeds up slightly as it winds on.
+const yAt = t => ROLL.y0 + ROLL.pxPerFoot * (1 - Math.sqrt(1 - 2 * ROLL.speedUp * t / ROLL.secPerFoot)) / ROLL.speedUp;
+function fit(c, x) { const d = devicePixelRatio || 1, w = Math.round(c.clientWidth * d), h = Math.round(c.clientHeight * d); if (c.width !== w || c.height !== h) { c.width = w; c.height = h; } x.setTransform(d, 0, 0, d, 0, 0); x.clearRect(0, 0, c.clientWidth, c.clientHeight); return [c.clientWidth, c.clientHeight]; }
+// Without the scan, draw the paper and its holes.
+function drawPaper(y, s, W, H, bar) {
+  const l = 11 * s, r = 984 * s, top = y + bar / s, bottom = y - (H - bar) / s;
+  gc.fillStyle = '#67323a'; gc.fillRect(l, 0, r - l, H);
+  gc.fillStyle = 'rgba(0,0,0,.18)'; gc.fillRect(l, 0, 2, H); gc.fillRect(r - 2, 0, 2, H);
+  let a = 0, b = ROLL.holes.length;
+  while (a < b) { const m = (a + b) >> 1; if (ROLL.holes[m][0] < bottom - 20) a = m + 1; else b = m; }
+  gc.fillStyle = '#fff6e6'; gc.beginPath();
+  for (; a < ROLL.holes.length && ROLL.holes[a][0] < top; a++) {
+    const [hy, h, x] = ROLL.holes[a], w = 3.6 * s, cy = bar - (hy + h / 2 - y) * s, hh = Math.max(w, h / 2 * s);
+    gc.moveTo(x * s + w, cy); gc.ellipse(x * s, cy, w, hh, 0, 0, 7);
+  }
+  gc.fill();
+}
+function draw() {
+  const t = now(), y = yAt(t), [W, H] = fit(glow, gc), s = W / ROLL.width, bar = H - 14;
+  paper.style.transform = `translateY(${bar + y * s}px) scaleY(-1)`;
+  if (!ROLL.tiles) drawPaper(y, s, W, H, bar);
+  const active = new Map();
+  for (const n of notes) {
+    if (n[ON] > t) break;
+    if (n[OFF] + 0.06 > t) active.set(n[KEY], n);
+  }
+  gc.fillStyle = '#d9a441'; gc.fillRect(0, bar, W, 2);
+  for (const n of active.values()) {
+    const top = bar - (n[Y1] - y) * s, x = n[X] * s, r = ROLL.keyWidth * s * .55;
+    gc.fillStyle = 'rgba(255,190,60,.9)'; gc.fillRect(x - r, Math.min(top, bar), 2 * r, Math.max(3, bar - top));
+    const grad = gc.createRadialGradient(x, bar, 0, x, bar, 26); grad.addColorStop(0, 'rgba(255,200,80,.9)'); grad.addColorStop(1, 'rgba(255,200,80,0)');
+    gc.fillStyle = grad; gc.fillRect(x - 26, bar - 26, 52, 40);
+  }
+  const [kw, kh] = fit(keys, kc), u = ROLL.keyWidth * s, at = k => (ROLL.middleX + (k - 63) * ROLL.keyWidth) * s;
+  kc.fillStyle = '#2a1a15'; kc.fillRect(0, 0, kw, kh);
+  for (let k = lowKey; k <= highKey; k++) if (!black(k)) {   // white keys reach half-way under neighbouring black ones
+    const l = at(k) - u / 2 - (k > lowKey && black(k - 1) ? u / 2 : 0), r = at(k) + u / 2 + (k < highKey && black(k + 1) ? u / 2 : 0);
+    kc.fillStyle = active.has(k) ? '#ffbe3c' : '#f6efe2'; kc.fillRect(l + .5, 0, r - l - 1, kh - 6);
+  }
+  for (let k = lowKey; k <= highKey; k++) if (black(k)) { kc.fillStyle = active.has(k) ? '#e08a00' : '#17110f'; kc.fillRect(at(k) - u * .45, 0, u * .9, kh * .58); }
+  if (document.activeElement !== $('seek') || playing) $('seek').value = t;
+  const m = v => Math.floor(v / 60) + ':' + String(Math.floor(v % 60)).padStart(2, '0');
+  $('clock').textContent = m(t) + ' / ' + m(END);
+}
+function frame() { if (playing) { draw(); requestAnimationFrame(frame); } }
+
+$('seek').max = END;
+$('drawn').hidden = !!ROLL.tiles;
+$('play').onclick = () => { if (playing) { stop(); draw(); } else start(); };
+$('seek').oninput = e => moveTo(+e.target.value);
+$('rate').oninput = () => { $('rateOut').textContent = Math.round(rate() * 100) + '%'; if (playing) moveTo(now()); };
+$('dyn').onchange = () => { if (playing) moveTo(now()); };
+$('vol').oninput = () => { if (master) master.gain.value = +$('vol').value; };
+addEventListener('resize', draw);
+
+(async () => {
+  await Promise.all((ROLL.tiles || []).map(src => { const i = new Image(); i.alt = ''; i.src = src; paper.append(i); return i.decode().catch(() => {}); }));
+  draw();
+  for (const k of new Set(notes.map(n => n[KEY]))) { string(k); await new Promise(r => setTimeout(r)); }
+  $('play').disabled = false; $('play').textContent = 'Play';
+})();
+</script>
+</body>
+</html>
